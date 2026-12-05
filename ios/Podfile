@@ -13,7 +13,7 @@ if linkage != nil
   use_frameworks! :linkage => linkage.to_sym
 end
 
-target 'Dog' do
+target 'RNAPPAssignment' do
 
     :path => config[:reactNativePath],
     # An absolute path to your application root.

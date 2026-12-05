@@ -1,0 +1,7 @@
+ios/build/
+ios/Pods/
+android/build/
+android/.gradle/
+node_modules/
+patches/
+coverage/

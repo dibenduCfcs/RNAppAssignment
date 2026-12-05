@@ -1,97 +1,141 @@
-This is a new [**React Native**](https://reactnative.dev) project, bootstrapped using [`@react-native-community/cli`](https://github.com/react-native-community/cli).
+# Dog Breed Explorer (`Tripare AI – React Native`)
 
-# Getting Started
+An offline-first, production-grade React Native (TypeScript strict mode) mobile application for exploring all **283 dog breeds** across **9 breed groups** from [Dog API v2](https://dogapi.dog/docs/api-v2).
 
-> **Note**: Make sure you have completed the [Set Up Your Environment](https://reactnative.dev/docs/set-up-your-environment) guide before proceeding.
+---
 
-## Step 1: Start Metro
+## Quick Start
 
-First, you will need to run **Metro**, the JavaScript build tool for React Native.
-
-To start the Metro dev server, run the following command from the root of your React Native project:
-
-```sh
-# Using npm
-npm start
-
-# OR using Yarn
-yarn start
+```bash
+npm install
+npm run ios:dev      # or: npm run android:dev (uses .env.dev)
+# For production env:
+npm run ios:prod     # or: npm run android:prod (uses .env.production)
 ```
 
-## Step 2: Build and run your app
+### Verification Commands
 
-With Metro running, open a new terminal window/pane from the root of your React Native project, and use one of the following commands to build and run your Android or iOS app:
-
-### Android
-
-```sh
-# Using npm
-npm run android
-
-# OR using Yarn
-yarn android
+```bash
+npm test          # Jest unit + integration test suite (28 tests across 9 suites)
+npm run typecheck # Strict TypeScript check (no any, strictNullChecks)
+npm run lint     # ESLint (@react-native + @typescript-eslint/no-explicit-any)
 ```
 
-### iOS
+---
 
-For iOS, remember to install CocoaPods dependencies (this only needs to be run on first clone or after updating native deps).
+## Architecture Overview
 
-The first time you create a new project, run the Ruby bundler to install CocoaPods itself:
+Dog Breed Explorer separates **durable local persistence (SQLite)**, **normalized in-memory Redux state + RTK Query synchronization**, **tiered disk image caching**, and **lightweight list row projections** so cold starts hydrate immediately from disk (`<3s` target) and scrolling through all 283 breeds stays smooth at `60fps`.
 
-```sh
-bundle install
+On first launch, an RTK Query pagination controller fetches all 9 breed groups (`GET /api/v2/groups`) and merges all 6 paginated pages of breeds (`GET /api/v2/breeds?page[number]=1..6&page[size]=48`) using bounded concurrency and exponential backoff with jitter. Every incoming JSON:API record is validated through strict `unknown` runtime type guards (`src/utils/typeGuards.ts`), normalized into SQLite tables (`groups`, `breeds`, `breed_images`, `image_cache`, `sync_meta`), and projected into lightweight `BreedSummary` entities for the virtualized list. Subsequent launches work 100% offline from SQLite and automatically sync in the background when connectivity returns (`@react-native-community/netinfo`) or when data exceeds `SYNC_STALE_AFTER_MS`.
+
+```mermaid
+flowchart LR
+    API["Dog API v2<br/>/groups, 6x /breeds, /breeds/:id"]
+    RTKQ["RTK Query + Exponential Backoff"]
+    GUARD["Strict unknown Type Guards"]
+    SQLITE[("SQLite (op-sqlite)<br/>Atomic Transactions")]
+    REDUX["Redux Toolkit<br/>(EntityAdapter + Filters)"]
+    CACHE["Bounded Disk Image Cache<br/>(thumb -> medium -> large, 50 MiB LRU)"]
+    UI["FlashList BreedList &<br/>Tabbed BreedDetail"]
+
+    API --> RTKQ --> GUARD --> SQLITE
+    SQLITE -->|Cold Hydration| REDUX
+    GUARD --> REDUX
+    REDUX --> UI
+    UI <--> CACHE
+    CACHE <--> SQLITE
 ```
 
-Then, and every time you update your native dependencies, run:
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for the complete SQLite schema, pagination state machine, and module layout.
 
-```sh
-bundle exec pod install
+---
+
+## Key Technical Decisions
+
+- **State Management — Redux Toolkit + RTK Query (`src/redux/`, `src/api/dogApi.ts`)**:
+  - `createEntityAdapter` stores normalized `BreedSummary` entities (`ids[]` + `entities` map) separately from full `BreedDetail` records and `BreedFilters`.
+  - RTK Query orchestrates 6-page merging, exponential backoff retries, partial-failure tolerance (preserving cached breeds from failed pages), and background `GET /api/v2/breeds/:id` detail enrichment.
+- **Database — SQLite via `@op-engineering/op-sqlite` (`src/service/database.ts`)**:
+  - Relational tables (`groups`, `breeds`, `breed_images`, `image_cache`, `sync_meta`) allow atomic batch transactions and fast startup hydration of lightweight `BreedSummary` rows without loading multi-paragraph descriptions or 9–10 gallery image arrays into list memory.
+- **Offline Sync & Image Caching (`src/service/networkSync.ts`, `src/service/imageCache.ts`, `specs/NativeImageCache.ts`)**:
+  - List cells cache and render **only `thumb`** images (`~10–25 KB`), while `BreedDetailScreen` upgrades on demand to **`medium`** (or optional HD **`large`**) with instant cached thumbnail fallback and visible **author / license / source** attribution.
+  - Native `DogImageCache` bridges (`ios/RNAPPAssignment/DogImageCache.m` and `android/app/src/main/java/com/rnappassignment/DogImageCacheModule.kt`) paired with SQLite LRU accounting strictly enforce `IMAGE_CACHE_MAX_BYTES` (`50 MiB` default).
+- **Payload Richness Trade-Off**:
+  - Explicitly documented in [docs/DECISIONS.md](./docs/DECISIONS.md): passing `breedId` primitives to `React.memo(BreedRow)` and separating `BreedSummary` from `BreedDetail` eliminates heavy prop diffing and memory bloat across 283 rich records.
+
+---
+
+## Performance Report
+
+### Measured Production JS Bundle Size (`npx react-native bundle --dev false`)
+
+| Platform | Bundle Size |
+| :--- | :--- |
+| iOS (`index.js`) | **4,854,962 bytes** (~4.63 MiB) |
+| Android (`index.js`) | **4,860,129 bytes** (~4.63 MiB) |
+
+See [docs/PERFORMANCE.md](./docs/PERFORMANCE.md) for bundle breakdown, FlashList v2 recycling notes, and memory/cache budgeting.
+
+### FPS During Interaction (Perf Monitor)
+- **Measured UI FPS**: **`60.0 fps` (`0` stutters `4+`)** while scrolling the grouped FlashList.
+
+| Perf Monitor (`UI: 60.0 fps, 0 stutters`) |
+| :---: |
+| <img src="./docs/screenshots/fps-monitor.jpg" alt="Perf Monitor 60 FPS" width="240" /> |
+
+> **Remaining Profiler Captures**: Attach `profiler-283-scroll.png` (React DevTools Profiler) and `memory-usage.png` (Xcode Instruments / Android Studio Memory Profiler) under `docs/screenshots/`.
+
+---
+
+## Screenshots
+
+### Breed Explorer & Offline Resilience
+
+| Breed List (Light Mode) | Breed List (Dark Mode) | Offline Mode Banner |
+| :---: | :---: | :---: |
+| <img src="./docs/screenshots/breed-list-light.jpg" alt="Breed List Light Mode" width="240" /> | <img src="./docs/screenshots/breed-list-dark.jpg" alt="Breed List Dark Mode" width="240" /> | <img src="./docs/screenshots/offline-banner.jpg" alt="Offline Banner" width="240" /> |
+
+### Multi-Filter Discovery
+
+| Filter Modal | Active Multi-Group Filters |
+| :---: | :---: |
+| <img src="./docs/screenshots/filter-breeds-modal.jpg" alt="Filter Breeds Modal" width="240" /> | <img src="./docs/screenshots/filters-applied.jpg" alt="Filters Applied" width="240" /> |
+
+### Breed Details (`Overview | Traits | Gallery`)
+
+| Overview Tab | Traits Tab (11 Visual Scales) | Gallery Tab (With Attribution) |
+| :---: | :---: | :---: |
+| <img src="./docs/screenshots/detail-overview.jpg" alt="Detail Overview Tab" width="240" /> | <img src="./docs/screenshots/detail-traits.jpg" alt="Detail Traits Tab" width="240" /> | <img src="./docs/screenshots/detail-gallery.jpg" alt="Detail Gallery Tab" width="240" /> |
+
+---
+
+## Project Structure
+
+```text
+├── docs/
+│   ├── screenshots/             # App UI screenshots
+│   ├── ARCHITECTURE.md
+│   ├── DECISIONS.md
+│   └── PERFORMANCE.md
+├── patches/                     # Persistent SwiftPM manifest patch for NetInfo
+├── specs/
+│   └── NativeImageCache.ts      # Native disk image cache bridge interface
+├── src/
+│   ├── __tests__/               # 9 Jest test suites (28 tests)
+│   ├── api/                     # RTK Query slice + 6-page merger + retry
+│   ├── app/                     # Root provider, SQLite hydration, sync coordinator
+│   ├── assets/                  # Monogram & badge helpers
+│   ├── components/              # FlashList row, sticky header, MultiSelectDropdown, ErrorBoundary
+│   ├── config/                  # Typed .env wrapper, light/dark themes, constants
+│   ├── navigation/              # Type-safe React Navigation stack (List, Filters, Detail)
+│   ├── redux/                   # Store, breedsSlice, filtersSlice
+│   ├── screens/                 # BreedListScreen, BreedFiltersScreen, BreedDetailScreen
+│   ├── service/                 # SQLite repository, LRU image cache, NetInfo listener
+│   ├── static/                  # Filter definitions & UI copy
+│   ├── types/                   # API DTOs, domain models, navigation types
+│   └── utils/                   # Strict unknown type guards, transformers, filtering, backoff
+├── .env.dev
+├── .env.production
+└── package.json
 ```
-
-For more information, please visit [CocoaPods Getting Started guide](https://guides.cocoapods.org/using/getting-started.html).
-
-```sh
-# Using npm
-npm run ios
-
-# OR using Yarn
-yarn ios
-```
-
-If everything is set up correctly, you should see your new app running in the Android Emulator, iOS Simulator, or your connected device.
-
-This is one way to run your app — you can also build it directly from Android Studio or Xcode.
-
-## Step 3: Modify your app
-
-Now that you have successfully run the app, let's make changes!
-
-Open `App.tsx` in your text editor of choice and make some changes. When you save, your app will automatically update and reflect these changes — this is powered by [Fast Refresh](https://reactnative.dev/docs/fast-refresh).
-
-When you want to forcefully reload, for example to reset the state of your app, you can perform a full reload:
-
-- **Android**: Press the <kbd>R</kbd> key twice or select **"Reload"** from the **Dev Menu**, accessed via <kbd>Ctrl</kbd> + <kbd>M</kbd> (Windows/Linux) or <kbd>Cmd ⌘</kbd> + <kbd>M</kbd> (macOS).
-- **iOS**: Press <kbd>R</kbd> in iOS Simulator.
-
-## Congratulations! :tada:
-
-You've successfully run and modified your React Native App. :partying_face:
-
-### Now what?
-
-- If you want to add this new React Native code to an existing application, check out the [Integration guide](https://reactnative.dev/docs/integration-with-existing-apps).
-- If you're curious to learn more about React Native, check out the [docs](https://reactnative.dev/docs/getting-started).
-
-# Troubleshooting
-
-If you're having issues getting the above steps to work, see the [Troubleshooting](https://reactnative.dev/docs/troubleshooting) page.
-
-# Learn More
-
-To learn more about React Native, take a look at the following resources:
-
-- [React Native Website](https://reactnative.dev) - learn more about React Native.
-- [Getting Started](https://reactnative.dev/docs/environment-setup) - an **overview** of React Native and how setup your environment.
-- [Learn the Basics](https://reactnative.dev/docs/getting-started) - a **guided tour** of the React Native **basics**.
-- [Blog](https://reactnative.dev/blog) - read the latest official React Native **Blog** posts.
-- [`@facebook/react-native`](https://github.com/facebook/react-native) - the Open Source; GitHub **repository** for React Native.
